@@ -1,90 +1,131 @@
-import Event from "../models/Event.js";
-import Ticket from "../models/Ticket.js";
-import { stkPush } from "../services/mpesaService.js";
+import axios from "axios";
+import Ticket from "../models/ticketModel.js";
+import Event from "../models/eventModel.js";
 
-export const initiateStkPush = async (req, res) => {
+// Generate Safaricom OAuth Token
+const getMpesaToken = async () => {
+  const auth = Buffer.from(
+    `${process.env.MPESA_CONSUMER_KEY}:${process.env.MPESA_CONSUMER_SECRET}`
+  ).toString("base64");
+
+  const response = await axios.get(
+    "https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials",
+    {
+      headers: { Authorization: `Basic ${auth}` },
+    }
+  );
+
+  return response.data.access_token;
+};
+
+// Initiate STK Push
+export const initiateSTKPush = async (req, res) => {
   try {
     const { eventId, phone, quantity = 1 } = req.body;
-    if (!eventId || !phone) return res.status(400).json({ message: "eventId and phone are required" });
+
+    if (!eventId || !phone) {
+      return res
+        .status(400)
+        .json({ message: "eventId and phone are required" });
+    }
 
     const event = await Event.findById(eventId);
-    if (!event) return res.status(404).json({ message: "Event not found" });
+    if (!event) {
+      return res.status(404).json({ message: "Event not found" });
+    }
 
-    const priceAtPurchase = event.price;
-    const total = priceAtPurchase * quantity;
+    const total = event.price * quantity;
 
-    // 1) create pending ticket
+    // Create ticket with pending status
     const ticket = await Ticket.create({
       event: event._id,
-      user: req.user._id,
+      user: req.user._id, // ✅ requires auth middleware
       phone,
       quantity,
-      priceAtPurchase,
+      priceAtPurchase: event.price,
       total,
       paymentStatus: "pending",
     });
 
-    // 2) trigger STK push
-    const resp = await stkPush({
-      amount: total,
-      phone,
-      accountReference: event.title?.slice(0, 12) || "TECH_EVENTS",
-      transactionDesc: `Ticket for ${event.title}`,
-    });
+    const token = await getMpesaToken();
 
-    // 3) store IDs
-    ticket.merchantRequestId = resp.MerchantRequestID;
-    ticket.checkoutRequestId = resp.CheckoutRequestID;
+    const timestamp = new Date()
+      .toISOString()
+      .replace(/[-:.TZ]/g, "")
+      .slice(0, 14);
+    const password = Buffer.from(
+      `${process.env.MPESA_SHORTCODE}${process.env.MPESA_PASSKEY}${timestamp}`
+    ).toString("base64");
+
+    const stkResponse = await axios.post(
+      "https://sandbox.safaricom.co.ke/mpesa/stkpush/v1/processrequest",
+      {
+        BusinessShortCode: process.env.MPESA_SHORTCODE,
+        Password: password,
+        Timestamp: timestamp,
+        TransactionType: "CustomerPayBillOnline",
+        Amount: total,
+        PartyA: phone,
+        PartyB: process.env.MPESA_SHORTCODE,
+        PhoneNumber: phone,
+        CallBackURL: `${process.env.BASE_URL}/api/payments/callback`,
+        AccountReference: `EVT${event._id}`,
+        TransactionDesc: `Ticket purchase for ${event.title}`,
+      },
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+
+    // Save M-Pesa details
+    ticket.merchantRequestId = stkResponse.data.MerchantRequestID;
+    ticket.checkoutRequestId = stkResponse.data.CheckoutRequestID;
     await ticket.save();
 
-    return res.json({
-      message: "STK push initiated. Check your phone.",
+    res.json({
+      message: "STK push initiated",
       ticketId: ticket._id,
-      mpesa: resp,
+      data: stkResponse.data,
     });
-  } catch (err) {
-    console.error("STK error:", err?.response?.data || err.message);
-    return res.status(500).json({ message: "Failed to initiate payment", error: err.message });
+  } catch (error) {
+    console.error("STK Error:", error.response?.data || error.message);
+    res
+      .status(500)
+      .json({ message: "STK push failed", error: error.response?.data || error.message });
   }
 };
 
-// M-Pesa will POST here (no auth header)
+// Callback from Safaricom
 export const mpesaCallback = async (req, res) => {
   try {
-    const { Body } = req.body || {};
-    const stkCallback = Body?.stkCallback;
-    if (!stkCallback) {
-      return res.status(400).json({ message: "Invalid callback payload" });
-    }
+    const { Body } = req.body;
+    const stkCallback = Body.stkCallback;
 
-    const { MerchantRequestID, CheckoutRequestID, ResultCode, ResultDesc, CallbackMetadata } = stkCallback;
+    const ticket = await Ticket.findOne({
+      checkoutRequestId: stkCallback.CheckoutRequestID,
+    });
 
-    // find ticket by CheckoutRequestID
-    const ticket = await Ticket.findOne({ checkoutRequestId: CheckoutRequestID });
     if (!ticket) {
-      // Always 200 to M-Pesa
-      return res.status(200).json({ message: "Ticket not found, but acknowledged" });
+      return res.status(404).json({ message: "Ticket not found" });
     }
 
-    ticket.resultCode = String(ResultCode);
-    ticket.resultDesc = ResultDesc;
-    ticket.callbackMetadata = CallbackMetadata || {};
-
-    if (String(ResultCode) === "0") {
-      // paid
-      const items = CallbackMetadata?.Item || [];
-      const receipt = items.find((i) => i.Name === "MpesaReceiptNumber")?.Value;
-      ticket.mpesaReceiptNumber = receipt || ticket.mpesaReceiptNumber;
+    if (stkCallback.ResultCode === 0) {
       ticket.paymentStatus = "paid";
+      ticket.mpesaReceiptNumber =
+        stkCallback.CallbackMetadata.Item.find((i) => i.Name === "MpesaReceiptNumber")
+          ?.Value || null;
     } else {
       ticket.paymentStatus = "failed";
     }
 
+    ticket.resultCode = stkCallback.ResultCode;
+    ticket.resultDesc = stkCallback.ResultDesc;
+    ticket.callbackMetadata = stkCallback.CallbackMetadata;
     await ticket.save();
-    return res.status(200).json({ message: "Callback processed" });
-  } catch (err) {
-    console.error("Callback error:", err.message);
-    // Still return 200 to avoid M-Pesa retries storm
-    return res.status(200).json({ message: "Callback error acknowledged" });
+
+    res.json({ message: "Callback processed successfully" });
+  } catch (error) {
+    console.error("Callback Error:", error.message);
+    res.status(500).json({ message: "Callback error", error: error.message });
   }
 };

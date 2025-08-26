@@ -3,15 +3,17 @@ import dotenv from "dotenv";
 import cors from "cors";
 import connectDB from "./config/db.js";
 
-// Import routes
+// Routes
 import authRoutes from "./routes/authRoutes.js";
 import eventRoutes from "./routes/eventRoutes.js";
-import reportRoutes from "./routes/reportRoutes.js";   // ✅ for reports
+import reportRoutes from "./routes/reportRoutes.js";
+import ticketRoutes from "./routes/ticketRoutes.js"; // ✅ Tickets
+
+// Seeders
+import seedUsers from "./seedUsers.js";
+import seedEvents from "./seedEvents.js";
 
 dotenv.config();
-
-// Connect DB once
-connectDB();
 
 const app = express();
 
@@ -19,14 +21,21 @@ const app = express();
 app.use(express.json());
 app.use(cors());
 
-// Routes
-app.use("/api/auth", authRoutes);       // Register & Login
-app.use("/api/events", eventRoutes);    // Event management
-app.use("/api/reports", reportRoutes);  // Reports (Admin/Employee)
+// Connect DB + seed initial data
+connectDB().then(async () => {
+  await seedUsers();   // ✅ create admin & employee
+  await seedEvents();  // ✅ create sample events
+});
 
-// Test route
+// Routes
+app.use("/api/auth", authRoutes);
+app.use("/api/events", eventRoutes);
+app.use("/api/reports", reportRoutes);
+app.use("/api/tickets", ticketRoutes); // ✅ tickets routes
+
+// Health check
 app.get("/", (req, res) => {
-  res.send("API is running...");
+  res.send("✅ API is running...");
 });
 
 const PORT = process.env.PORT || 5000;
